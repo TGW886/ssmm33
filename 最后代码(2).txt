@@ -1,0 +1,382 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <ctype.h>  // 用于输入清理
+
+// SM3标准初始IV（32bit*8，GM/T 0004-2012规定）
+static const uint32_t IV[8] = {
+    0x7380166f, 0x4914b2b9, 0x172442d7, 0xda8a0600,
+    0xa96f30bc, 0x163138aa, 0xe38dee4d, 0xb0fb0e4e
+};
+
+// 常量Tj：1-16轮使用T1，17-64轮使用T2
+#define T1 0x79cc4519
+#define T2 0x7a879d8a
+
+// 工具函数：循环左移（n为移位位数，范围1-31）
+static uint32_t rotl(uint32_t x, uint8_t n) {
+    return (x << n) | (x >> (32 - n));
+}
+
+// 置换函数P0（SM3标准定义）
+static uint32_t P0(uint32_t x) {
+    return x ^ rotl(x, 9) ^ rotl(x, 17);
+}
+
+// 置换函数P1（SM3标准定义）
+static uint32_t P1(uint32_t x) {
+    return x ^ rotl(x, 15) ^ rotl(x, 23);
+}
+
+// FF函数：1-16轮实现（异或操作）
+static uint32_t FF1(uint32_t x, uint32_t y, uint32_t z) {
+    return x ^ y ^ z;
+}
+
+// FF函数：17-64轮实现（与或组合操作）
+static uint32_t FF2(uint32_t x, uint32_t y, uint32_t z) {
+    return (x & y) | (x & z) | (y & z);
+}
+
+// GG函数：1-16轮实现（异或操作）
+static uint32_t GG1(uint32_t x, uint32_t y, uint32_t z) {
+    return x ^ y ^ z;
+}
+
+// GG函数：17-64轮实现（与或非组合操作）
+static uint32_t GG2(uint32_t x, uint32_t y, uint32_t z) {
+    return (x & y) | ((~x) & z);
+}
+
+// 模块1：消息填充（严格遵循SM3填充规则）
+// input：原始输入数据，input_len：原始数据长度（字节），pad_len：输出填充后总长度（字节）
+static uint8_t* sm3_pad(const uint8_t* input, size_t input_len, size_t* pad_len) {
+    size_t l_bit = input_len * 8;  // 原始消息长度（bit）
+    // 计算需补0的bit数：使l_bit + 1 + k ≡ 448 mod 512
+    size_t k_bit = (448 - l_bit % 512 + 512) % 512;
+    *pad_len = input_len + (k_bit + 64) / 8;  // 填充后总字节数（1个"1"bit + k个"0"bit + 64bit长度）
+
+    // 分配填充后内存
+    uint8_t* pad_data = (uint8_t*)malloc(*pad_len);
+    if (!pad_data) {
+        perror("内存分配失败（填充模块）");
+        return NULL;
+    }
+
+    // 步骤1：复制原始数据
+    memcpy(pad_data, input, input_len);
+    // 步骤2：补1个"1"bit（字节最高位设为1，其余位0）
+    pad_data[input_len] = 0x80;
+    // 步骤3：补k_bit-7个"0"bit（填充剩余字节为0）
+    memset(pad_data + input_len + 1, 0, (*pad_len - input_len - 1 - 8));
+    // 步骤4：补64bit原始长度（大端序存储，高位在前）
+    uint64_t len_64bit = l_bit;
+    for (int i = 0; i < 8; i++) {
+        pad_data[*pad_len - 8 + i] = (len_64bit >> (56 - 8 * i)) & 0xFF;
+    }
+
+    return pad_data;
+}
+
+// 模块2：分组扩展（将512bit分组扩展为W(68字)和W'(64字)）
+static void sm3_expand(const uint8_t* block, uint32_t W[68], uint32_t W1[64]) {
+    // 步骤1：初始化W[0]-W[15]（将512bit分组按32bit拆分，大端序转换）
+    for (int i = 0; i < 16; i++) {
+        W[i] = (uint32_t)block[4*i] << 24 |    // 第i个32bit字的第1字节（高位）
+               (uint32_t)block[4*i+1] << 16 |  // 第2字节
+               (uint32_t)block[4*i+2] << 8 |   // 第3字节
+               (uint32_t)block[4*i+3];         // 第4字节（低位）
+    }
+
+    // 步骤2：计算W[16]-W[67]（SM3扩展公式）
+    for (int j = 16; j < 68; j++) {
+        W[j] = P1(W[j-16] ^ W[j-9] ^ rotl(W[j-3], 15)) ^
+               rotl(W[j-13], 7) ^ W[j-6];
+    }
+
+    // 步骤3：计算W'[0]-W'[63]（W'_j = W_j XOR W_{j+4}）
+    for (int j = 0; j < 64; j++) {
+        W1[j] = W[j] ^ W[j+4];
+    }
+}
+
+// 模块3：压缩函数（对单个512bit分组进行64轮迭代压缩）
+// cv：当前链接变量（输入初始IV，输出压缩后结果），block：512bit分组数据
+static void sm3_compress(uint32_t cv[8], const uint8_t* block) {
+    uint32_t W[68] = {0};   // 扩展后68个32bit字
+    uint32_t W1[64] = {0};  // 扩展后64个32bit字
+    sm3_expand(block, W, W1);
+
+    // 初始化8个工作变量（复制当前链接变量）
+    uint32_t A = cv[0], B = cv[1], C = cv[2], D = cv[3];
+    uint32_t E = cv[4], F = cv[5], G = cv[6], H = cv[7];
+    uint32_t SS1, SS2, TT1, TT2;  // 临时变量
+
+    // 64轮迭代（分1-16轮和17-64轮）
+    for (int j = 0; j < 64; j++) {
+        if (j < 16) {
+            // 第1-16轮：使用T1、FF1、GG1
+            SS1 = rotl((rotl(A, 12) + E + rotl(T1, j % 32)), 7);
+            SS2 = SS1 ^ rotl(A, 12);
+            TT1 = FF1(A, B, C) + D + SS2 + W1[j];
+            TT2 = GG1(E, F, G) + H + SS1 + W[j];
+        } else {
+            // 第17-64轮：使用T2、FF2、GG2
+            SS1 = rotl((rotl(A, 12) + E + rotl(T2, j % 32)), 7);
+            SS2 = SS1 ^ rotl(A, 12);
+            TT1 = FF2(A, B, C) + D + SS2 + W1[j];
+            TT2 = GG2(E, F, G) + H + SS1 + W[j];
+        }
+
+        // 并行更新工作变量（必须用临时变量存储旧值，避免顺序错误）
+        uint32_t D_old = D, C_old = C, B_old = B, A_old = A;
+        uint32_t H_old = H, G_old = G, F_old = F, E_old = E;
+
+        D = C_old;
+        C = rotl(B_old, 9);
+        B = A_old;
+        A = TT1;
+        H = G_old;
+        G = rotl(F_old, 19);
+        F = E_old;
+        E = P0(TT2);
+    }
+
+    // 压缩结果与原链接变量异或，更新链接变量
+    cv[0] ^= A;
+    cv[1] ^= B;
+    cv[2] ^= C;
+    cv[3] ^= D;
+    cv[4] ^= E;
+    cv[5] ^= F;
+    cv[6] ^= G;
+    cv[7] ^= H;
+}
+
+// 核心哈希函数：输入字节流，输出64位十六进制哈希字符串（需调用者free）
+char* sm3_hash(const uint8_t* input, size_t input_len) {
+    // 步骤1：初始化链接变量（复制标准IV）
+    uint32_t cv[8];
+    memcpy(cv, IV, sizeof(IV));
+
+    // 步骤2：消息填充
+    size_t pad_len = 0;
+    uint8_t* pad_data = sm3_pad(input, input_len, &pad_len);
+    if (!pad_data) return NULL;
+
+    // 步骤3：分组迭代压缩（每个分组64字节=512bit）
+    for (size_t i = 0; i < pad_len; i += 64) {
+        sm3_compress(cv, pad_data + i);
+    }
+    free(pad_data);  // 释放填充数据内存
+
+    // 步骤4：转换为64位十六进制字符串（每个32bit字转8位十六进制）
+    char* hash_str = (char*)malloc(65);  // 64个字符 + 字符串结束符'\0'
+    if (!hash_str) {
+        perror("内存分配失败（哈希结果转换）");
+        return NULL;
+    }
+    for (int i = 0; i < 8; i++) {
+        sprintf(hash_str + 8*i, "%08x", cv[i]);  // 不足8位补0，确保格式统一
+    }
+    hash_str[64] = '\0';  // 字符串结束标志
+
+    return hash_str;
+}
+
+// 辅助函数：读取文件内容（支持二进制文件，如图片、文档）
+// filename：文件路径，file_len：输出文件长度（字节），返回文件内容缓冲区（需调用者free）
+static uint8_t* read_file(const char* filename, size_t* file_len) {
+    // 以二进制模式打开文件（避免文本模式转换换行符）
+    FILE* fp = fopen(filename, "rb");
+    if (!fp) {
+        fprintf(stderr, "错误：无法打开文件「%s」\n", filename);
+        return NULL;
+    }
+
+    // 获取文件长度（移动文件指针到末尾）
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        fprintf(stderr, "错误：无法获取文件「%s」长度\n", filename);
+        return NULL;
+    }
+    *file_len = ftell(fp);
+    rewind(fp);  // 恢复文件指针到开头
+
+    // 分配内存并读取文件
+    uint8_t* file_data = (uint8_t*)malloc(*file_len);
+    if (!file_data) {
+        fclose(fp);
+        perror("错误：文件内存分配失败");
+        return NULL;
+    }
+    size_t read_bytes = fread(file_data, 1, *file_len, fp);
+    if (read_bytes != *file_len) {
+        free(file_data);
+        fclose(fp);
+        fprintf(stderr, "错误：读取文件「%s」不完整（预期%d字节，实际%d字节）\n",
+                filename, (int)*file_len, (int)read_bytes);
+        return NULL;
+    }
+
+    fclose(fp);
+    return file_data;
+}
+
+// 辅助函数：清理输入缓冲区（解决scanf后getchar残留换行问题）
+static void clear_input_buffer() {
+    int c;
+    while ((c = getchar()) != '\n' && c != EOF);  // 读取到换行或EOF为止
+}
+
+//手动输入交互（支持连续输入多个案例，直到EOF结束）
+static void interactive_mode() {
+    int case_count = 0;
+    printf("========================================= SM3哈希计算器 =========================================\n");
+    printf("支持连续输入多个案例，直到输入EOF（按Ctrl+Z回车结束）\n");
+    printf("=================================================================================================\n");
+
+    // 循环处理多个案例，直到EOF
+    while (1) {
+        int choice;
+        char* hash_result = NULL;
+        case_count++;
+	printf("\n========================================  第%d个计算案例  ========================================\n", case_count);
+        printf("请选择输入类型：\n");
+        printf("  1. 手动输入字符串（支持中英文、特殊字符）\n");
+        printf("  2. 输入文件路径（计算文件的SM3哈希，支持二进制文件）\n");
+        printf("请输入选择（1/2）或输入EOF结束：");
+
+        // 读取用户选择（处理无效输入和EOF）
+        while (1) {
+            int ret = scanf("%d", &choice);
+            if (ret == EOF) {
+                // 用户输入EOF，退出循环
+                printf("\n\n检测到EOF，退出程序...\n");
+                return;
+            } else if (ret == 1 && (choice == 1 || choice == 2)) {
+                clear_input_buffer();  // 清理scanf残留的换行符
+                break;
+            } else {
+                clear_input_buffer();
+                fprintf(stderr, "无效选择！请输入1或2，或输入EOF结束：");
+            }
+        }
+
+        if (choice == 1) {
+            // 场景1：手动输入字符串
+            char input_str[1024];  // 支持最大1023字符输入
+            printf("\n请输入字符串（直接回车确认）：");
+            if (fgets(input_str, sizeof(input_str), stdin) == NULL) {
+                // fgets返回NULL可能是EOF
+                printf("\n检测到EOF，退出程序...\n");
+                return;
+            }
+
+            // 去除fgets读取的换行符（若存在）
+            size_t str_len = strlen(input_str);
+            if (str_len > 0 && input_str[str_len - 1] == '\n') {
+                input_str[str_len - 1] = '\0';
+                str_len--;
+            }
+
+            // 计算并输出哈希
+            printf("\n正在计算字符串「%s」的SM3哈希...\n", input_str);
+            hash_result = sm3_hash((uint8_t*)input_str, str_len);
+        } else if (choice == 2) {
+            // 场景2：输入文件路径
+            char file_path[512];
+            printf("\n请输入文件完整路径（例如：C:\\test.txt 或 /home/user/test.jpg）：");
+            if (fgets(file_path, sizeof(file_path), stdin) == NULL) {
+                // fgets返回NULL可能是EOF
+                printf("\n检测到EOF，退出程序...\n");
+                return;
+            }
+
+            // 去除换行符
+            size_t path_len = strlen(file_path);
+            if (path_len > 0 && file_path[path_len - 1] == '\n') {
+                file_path[path_len - 1] = '\0';
+                path_len--;
+            }
+
+            // 读取文件并计算哈希
+            size_t file_len = 0;
+            uint8_t* file_data = read_file(file_path, &file_len);
+            if (!file_data) {
+                printf("当前案例计算失败，继续下一个案例（输入EOF可结束）...\n");
+                continue;  // 读取文件失败，继续下一个案例
+            }
+
+            printf("\n正在计算文件「%s」的SM3哈希（文件大小：%d字节）...\n", file_path, (int)file_len);
+            hash_result = sm3_hash(file_data, file_len);
+            free(file_data);  // 释放文件数据内存
+        }
+
+        // 输出结果
+        if (hash_result) {
+            printf("=================================================================================================\n");
+            printf("第%d个案例SM3哈希结果：%s\n", case_count, hash_result);
+            printf("=================================================================================================\n");
+            free(hash_result);
+        } else {
+            fprintf(stderr, "第%d个案例：SM3哈希计算失败\n", case_count);
+        }
+
+        printf("\n按Enter键继续下一个案例（或输入EOF结束）...");
+        // 等待用户按Enter，同时检测EOF
+        int c = getchar();
+        if (c == EOF) {
+            printf("\n检测到EOF，退出程序...\n");
+            return;
+        }
+        // 清理剩余的换行符
+        clear_input_buffer();
+    }
+}
+
+// 主函数：支持命令行参数调用 + 手动输入交互（连续案例）
+int main(int argc, char* argv[]) {
+    // 情况1：命令行参数调用（兼容原有功能）
+    if (argc == 3) {
+        char* hash_result = NULL;
+        if (strcmp(argv[1], "-s") == 0) {
+            // 命令行字符串输入：./sm3_tool -s "abc"
+            size_t str_len = strlen(argv[2]);
+            hash_result = sm3_hash((uint8_t*)argv[2], str_len);
+            printf("字符串「%s」的SM3哈希：%s\n", argv[2], hash_result ? hash_result : "计算失败");
+        } else if (strcmp(argv[1], "-f") == 0) {
+            // 命令行文件输入：./sm3_tool -f test.txt
+            size_t file_len = 0;
+            uint8_t* file_data = read_file(argv[2], &file_len);
+            if (file_data) {
+                hash_result = sm3_hash(file_data, file_len);
+                printf("文件「%s」的SM3哈希：%s\n", argv[2], hash_result ? hash_result : "计算失败");
+                free(file_data);
+            }
+        } else {
+            fprintf(stderr, "无效参数！命令行使用方法：\n");
+            fprintf(stderr, "  字符串输入：%s -s \"输入字符串\"\n", argv[0]);
+            fprintf(stderr, "  文件输入：%s -f 文件名\n", argv[0]);
+            fprintf(stderr, "  手动输入（连续案例）：直接运行 %s（无需参数）\n", argv[0]);
+            return 1;
+        }
+        if (hash_result) free(hash_result);
+    }
+    // 情况2：无参数调用（进入手动输入交互模式，支持连续案例）
+    else if (argc == 1) {
+        interactive_mode();
+    }
+    // 情况3：参数数量错误
+    else {
+        fprintf(stderr, "参数错误！正确使用方法：\n");
+        fprintf(stderr, "  1. 命令行模式：\n");
+        fprintf(stderr, "     - 计算字符串：%s -s \"你的字符串\"\n", argv[0]);
+        fprintf(stderr, "     - 计算文件：%s -f 你的文件路径\n", argv[0]);
+        fprintf(stderr, "  2. 交互模式（连续案例）：直接运行 %s（无需任何参数）\n", argv[0]);
+        return 1;
+    }
+
+    return 0;
+}
